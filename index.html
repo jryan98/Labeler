@@ -110,7 +110,7 @@ details>div{padding:6px 0 12px}
     <label class="chk"><input type="checkbox" id="cont">Continuous tape (no gaps between labels)</label>
   </div></details>
   <details><summary>Connection help</summary><div>
-    <p class="hint" style="margin-top:0">Close the Phomemo app first, because the printer only talks to one app at a time. If it still won't connect, turn the printer off and on.</p>
+    <p class="hint" style="margin-top:0">The printer only talks to one phone at a time, so close the Phomemo app and this page on any other phone. If it still won't connect, forget the D30 in your phone's Bluetooth settings, then turn the printer off and on. Version 2.</p>
     <button id="all" style="margin-top:10px">Search all Bluetooth devices</button>
     <div id="log"></div>
   </div></details>
@@ -2506,8 +2506,14 @@ function button(){
 
 /* ---------- Bluetooth ---------- */
 const SVC=0xff00,WRITE=0xff02,NOTE=0xff03;
-let dev=null,chr=null,joining=null;
-function lamp(t){const on=!!(dev?.gatt.connected&&chr);$('conn').className=on?'on':'';$('connT').textContent=t||(on?dev.name||'Connected':dev?'Reconnect':'Connect')}
+let dev=null,chr=null,joining=null,giveUp=null,idle=0;
+// Android can leave a Bluetooth request hanging for ever, so nothing waits without a limit
+function limit(p,ms,what){let t;return Promise.race([p,new Promise((_,no)=>{t=setTimeout(()=>no(new DOMException(what+' timed out','TimeoutError')),ms)}),new Promise((_,no)=>{giveUp=()=>no(new DOMException('Cancelled','AbortError'))})]).finally(()=>clearTimeout(t))}
+function drop(){clearTimeout(idle);chr=null;try{dev?.gatt.disconnect()}catch{}}
+// Let go of the printer when it isn't being used, so another phone can have it
+function rest(){clearTimeout(idle);idle=setTimeout(()=>{if(busy||joining||!dev?.gatt.connected)return;log('Released the printer');drop();lamp();say('Printer released so others can use it. Print will reconnect.')},30000)}
+addEventListener('pagehide',drop);
+function lamp(t){const on=!!(dev?.gatt.connected&&chr);$('conn').className=on?'on':'';$('connT').textContent=t||(on?'Disconnect':dev?'Reconnect':'Connect')}
 async function pick(all){
   const o=all?{acceptAllDevices:true}:{filters:[{namePrefix:'D'},{namePrefix:'Phomemo'},{namePrefix:'Q'},{services:[SVC]}]};
   const d=await navigator.bluetooth.requestDevice({...o,optionalServices:[SVC]});
@@ -2518,28 +2524,29 @@ async function pick(all){
   log('Chose '+(d.name||'unnamed device'));
 }
 function join(){return joining??=(async()=>{
-  let err;
-  for(let i=1;i<=4;i++){
+  let err;clearTimeout(idle);
+  for(let i=1;i<=3;i++){
     try{
       if(dev.gatt.connected&&chr)return;
-      lamp('Connecting…');log('Connecting, try '+i);
-      const s=await dev.gatt.connect();await wait(150);
-      const v=await s.getPrimaryService(SVC);
-      const c=await v.getCharacteristic(WRITE);
+      lamp('Cancel');say(i>1?`Connecting, try ${i} of 3…`:'Connecting…');log('Connecting, try '+i);
+      const s=await limit(dev.gatt.connect(),12000,'Connecting');log('Link open');await wait(150);
+      const v=await limit(s.getPrimaryService(SVC),10000,'Finding the print service');
+      const c=await limit(v.getCharacteristic(WRITE),5000,'Opening the print channel');
       if(!dev.skipNotes)try{
-        const n=await v.getCharacteristic(NOTE);await n.startNotifications();
+        const n=await limit(v.getCharacteristic(NOTE),4000,'Status channel');await limit(n.startNotifications(),4000,'Status channel');
         n.addEventListener('characteristicvaluechanged',e=>log('Printer says '+[...new Uint8Array(e.target.value.buffer)].map(b=>b.toString(16).padStart(2,'0')).join(' ')));
-      }catch(e){await wait(300);if(!dev.gatt.connected){dev.skipNotes=true;throw e}} // Windows can drop the link here
+      }catch(e){if(e.name==='AbortError')throw e;await wait(300);if(!dev.gatt.connected){dev.skipNotes=true;throw e}} // Windows can drop the link here
       chr=c;log('Connected');return;
-    }catch(e){err=e;log(e.name+': '+e.message);chr=null;if(i<4)await wait(500*i)}
+    }catch(e){err=e;log(e.name+': '+e.message);drop();if(e.name==='AbortError')break;if(i<3)await wait(1000*i)}
   }
+  if(err.name!=='AbortError')dev=null; // choose afresh next time
   throw err;
 })().finally(()=>{joining=null;lamp()})}
 async function ready(all){if(!dev||all)await pick(all);await join()}
 async function send(b){
   if(!chr)throw new Error('The printer disconnected');
   const u=Uint8Array.from(b);
-  await(chr.properties.writeWithoutResponse?chr.writeValueWithoutResponse(u):chr.writeValueWithResponse(u));
+  await limit(chr.properties.writeWithoutResponse?chr.writeValueWithoutResponse(u):chr.writeValueWithResponse(u),8000,'Sending');
 }
 async function printOne(text){
   let data=raster(draw(text),$('flip').checked),cont=$('cont').checked;
@@ -2553,7 +2560,7 @@ async function printOne(text){
   await send([0x1b,0x64,0]);
   return rows;
 }
-const why=e=>e.name==='NotFoundError'?'No printer chosen.':e.name==='NetworkError'?"Couldn't reach the printer. Check it's on and the Phomemo app is closed.":e.name==='SecurityError'?'The browser blocked Bluetooth on this page.':e.message;
+const why=e=>e.name==='NotFoundError'?'No printer chosen.':e.name==='AbortError'?'Cancelled.':e.name==='NetworkError'||e.name==='TimeoutError'?"Couldn't connect. Close the Phomemo app, forget the D30 in this phone's Bluetooth settings, then turn the printer off and on.":e.name==='SecurityError'?'The browser blocked Bluetooth on this page.':e.message;
 
 async function run(){
   if(busy)return;
@@ -2572,8 +2579,8 @@ async function run(){
     resume=halt&&i<J.length?i:0;
     say(resume?`Stopped after ${i} of ${J.length}.`:J.length>1?`Sent ${J.length} labels.`:'Sent to the printer.');
     remember();
-  }catch(e){log(e.name+': '+e.message);resume=i;say(why(e),true)}
-  lock?.release().catch(()=>{});busy=false;button();
+  }catch(e){log(e.name+': '+e.message);if(e.name==='TimeoutError')drop();resume=i;say(why(e),true)}
+  rest();lock?.release().catch(()=>{});busy=false;button();
 }
 
 /* ---------- Recent ---------- */
@@ -2599,9 +2606,9 @@ $('fill').onclick=()=>{
   const a=Array.from({length:n},(_,i)=>$('pre').value+String(+f+i).padStart(f.length,'0'));
   const t=$('text').value.trimEnd();$('text').value=(t?t+'\n':'')+a.join('\n');say('');changed();
 };
-const connect=async all=>{if(busy)return;try{say('');await ready(all);say('Printer connected.')}catch(e){log(e.name+': '+e.message);say(why(e),true)}lamp()};
-$('conn').onclick=()=>connect(false);$('all').onclick=()=>connect(true);
-$('print').onclick=run;$('stop').onclick=()=>{halt=true;say('Stopping after this label…')};
+const connect=async all=>{if(busy||joining)return;try{say('');await ready(all);say('Printer connected.');rest()}catch(e){log(e.name+': '+e.message);say(why(e),true)}lamp()};
+$('conn').onclick=()=>{if(joining){halt=true;giveUp?.()}else if(busy)return;else if(dev?.gatt.connected&&chr){drop();lamp();say('Disconnected.')}else connect(false)};$('all').onclick=()=>connect(true);
+$('print').onclick=run;$('stop').onclick=()=>{halt=true;if(joining)giveUp?.();else say('Stopping after this label…')};
 if(!navigator.bluetooth){
   $('block').hidden=false;$('conn').disabled=true;
   $('block').textContent=/iPhone|iPad/.test(navigator.userAgent)?"iPhone and iPad browsers can't use Bluetooth printers. Open this page in Chrome on Android or a computer.":!isSecureContext?'Bluetooth only works when this page is opened from an https:// address.':'This browser can\'t use Bluetooth. Open the page in Chrome or Edge.';
